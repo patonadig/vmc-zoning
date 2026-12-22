@@ -1,0 +1,479 @@
+# VMC zoning box - OPERATIONAL firmware (ESP32-WROOM-32E N4 carrier board).
+# Single file, ready for the ESPHome dashboard.
+# To recalibrate the servos, flash vmc-zoning-config.yaml (same device name).
+#
+# - Every second the active mode is chosen and the flap targets are read from
+#   the mode table (script compute_targets). Priority:
+#     All open > showers > Workshop vent > forced Day/Night/Cooking > schedule
+# - Boot: no servo moves for 65 s (OTA rollback protection), then all open for
+#   30 s, then Auto.
+# - Motor always on, wired directly; the relay (GPIO16) is not used.
+# - Shower trigger: RH now (median of 3) minus the lowest RH of the last 5 min
+#   above the threshold. Offsets do not matter for it.
+
+substitutions:
+  # Servo calibration is only valid with this pulse range (0.5 - 2.5 ms).
+  servo_pulse_min: "2.5%"
+  servo_pulse_max: "12.5%"
+  dht_fast: 10s              # bathrooms with shower detection
+  dht_slow: 30s
+  shower_min: "40"           # minutes
+  vent_min: "60"             # Workshop vent, minutes
+  force_min: "60"            # forced All open / Day / Night / Cooking, minutes
+
+script:
+  # ==== MODE TABLE and mode selection (runs every second) ====
+  - id: compute_targets
+    then:
+      - lambda: |-
+          enum { DAY, NIGHT, COOKING, VENT, MAIN_SHOWER, KIDS_SHOWER, BOTH, ALL_OPEN };
+          static const char *const NAMES[] = {"Day", "Night", "Cooking", "Workshop vent",
+            "Main shower", "Kids shower", "Both showers", "All open"};
+          // Port opening in %
+          static const uint8_t TABLE[8][2][7] = {
+            //           Corr Main Kids Toil Kitc Laun Work
+            /* Day      */ {{  0,  20,  20, 100,  50,  70,  50},    // winter
+                            {100, 100, 100, 100,  50,  70, 100}},   // summer
+            /* Night    */ {{  0,  20,  20,  10,  50,  50,  20},
+                            {100, 100, 100,  10,   5,   5,  10}},
+            /* Cooking  */ {{  0,  10,  10,  50, 100,  20,  10},
+                            { 20,  20,  20,  50, 100,  20,  10}},
+            /* Vent     */ {{  0,  10,  10,  40,  20,  20, 100},
+                            { 40,  20,  20,  40,  20,  20, 100}},
+            /* Main shower */ {{  0, 100,  10,  10,   5,   5,   5},
+                            {  5, 100,  10,  10,   5,   5,   5}},
+            /* Kids shower */ {{  0,  30, 100,  30,  30,  30,  30},
+                            { 30,  30, 100,  30,  30,  30,  30}},
+            /* Both     */ {{  0, 100, 100,  10,   5,   5,   5},
+                            {  5, 100, 100,  10,   5,   5,   5}},
+            /* All open */ {{100, 100, 100, 100, 100, 100, 100},
+                            {100, 100, 100, 100, 100, 100, 100}},
+          };
+          static const uint8_t BATHROOM_FLOOR = 10;   // main bathroom and kids bathroom never below
+          static const uint8_t COOKING_FLOOR  = 20;   // kitchen, while cooking
+          // Schedule, minutes since midnight
+          static const int NIGHT_END = 6 * 60;        // night = 00:00 - 06:00
+          static const int COOK[2][2] = {{11 * 60 + 30, 12 * 60 + 45}, {18 * 60 + 20, 19 * 60 + 30}};
+
+          if (!id(g_ready)) return;
+
+          // Timers: 0 = off
+          auto active = [](uint32_t &until) {
+            if (until != 0 && (int32_t) (until - millis()) <= 0) until = 0;
+            return until != 0;
+          };
+          bool main_shower = active(id(g_main_shower_until));
+          bool kids_shower   = active(id(g_kids_shower_until));
+          bool vent   = active(id(g_vent_until));
+          if (!active(id(g_force_until))) id(g_force) = -1;
+          int force = id(g_force);
+
+          // Schedule, or the forced mode instead of it
+          int base = DAY;
+          auto now = id(sntp_time).now();
+          if (now.is_valid()) {
+            int m = now.hour * 60 + now.minute;
+            if (m < NIGHT_END) base = NIGHT;
+            for (auto &c : COOK) if (m >= c[0] && m < c[1]) base = COOKING;
+          }
+          if (force >= 0 && force != ALL_OPEN) base = force;
+
+          int mode = base;
+          if (vent) mode = VENT;
+          if (main_shower && kids_shower) mode = BOTH;
+          else if (main_shower) mode = MAIN_SHOWER;
+          else if (kids_shower) mode = KIDS_SHOWER;
+          int sel = (main_shower || kids_shower || vent) ? mode : force;   // what the selector shows
+          if (force == ALL_OPEN) sel = ALL_OPEN;
+          if (force == ALL_OPEN || id(g_boot_open)) mode = ALL_OPEN;
+
+          bool winter = id(winter_mode).state;
+          for (int i = 0; i < 7; i++) {
+            uint8_t v = TABLE[mode][winter ? 0 : 1][i];
+            if ((i == 1 || i == 2) && v < BATHROOM_FLOOR) v = BATHROOM_FLOOR;
+            if (i == 4 && base == COOKING && v < COOKING_FLOOR) v = COOKING_FLOOR;
+            id(g_want)[i] = v;
+          }
+
+          // Report changes
+          if (sel != id(g_shown)) {
+            id(g_shown) = sel;
+            id(mode_select).publish_state(sel < 0 ? "Auto" : NAMES[sel]);
+          }
+          char buf[96];
+          snprintf(buf, sizeof(buf), "%s (%s)", NAMES[mode], winter ? "winter" : "summer");
+          static std::string last_mode, last_flaps;
+          if (last_mode != buf) {
+            last_mode = buf;
+            id(active_mode).publish_state(last_mode);
+            ESP_LOGI("vmc", "Mode: %s", buf);
+          }
+          auto &w = id(g_want);
+          snprintf(buf, sizeof(buf), "Co %.0f Ma %.0f Ki %.0f To %.0f Kt %.0f La %.0f Wo %.0f",
+                   w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+          if (last_flaps != buf) {
+            last_flaps = buf;
+            id(flap_openings).publish_state(last_flaps);
+          }
+
+  # ==== Servos: start one per 150 ms tick, detach 700 ms later ====
+  - id: servo_tick
+    then:
+      - lambda: |-
+          // Servo % at flap 0 % and 100 %  (Corr, Main, Kids, Toil, Kitc, Laun, Work)
+          static const float CAL[7][2] = {{15, 69}, {10, 69}, {10, 65}, {0, 54}, {8, 64}, {12, 66}, {7, 64}};
+          static const uint32_t MOVE_MS = 700;
+          servo::Servo *const servos[7] = {id(servo_corridor), id(servo_mainbathroom), id(servo_kidsbathroom),
+            id(servo_toilet), id(servo_kitchen), id(servo_laundry), id(servo_workshop)};
+          static float applied[7] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+          static bool moving[7] = {};
+          static uint32_t started[7] = {};
+
+          for (int i = 0; i < 7; i++) {
+            if (moving[i] && millis() - started[i] >= MOVE_MS) {
+              servos[i]->detach();
+              moving[i] = false;
+            }
+          }
+          for (int i = 0; i < 7; i++) {
+            float f = id(g_want)[i];
+            if (std::isnan(f) || f == applied[i]) continue;
+            float pct = CAL[i][0] + (CAL[i][1] - CAL[i][0]) * f / 100.0f;
+            servos[i]->write(pct / 50.0f - 1.0f);
+            applied[i] = f;
+            moving[i] = true;
+            started[i] = millis();
+            ESP_LOGD("vmc", "Port %d: flap %.0f %% -> servo %.1f %%", i, f, pct);
+            break;   // next one on the next tick
+          }
+
+  # ==== Shower detection: called with every raw RH reading (b: 0 main bathroom, 1 kids bathroom) ====
+  - id: detect_shower
+    parameters:
+      b: int
+      rh: float
+    then:
+      - lambda: |-
+          static const int N = 30;   // 30 x 10 s = 5 min
+          struct Bath {
+            float raw[3], win[N];
+            int nraw, pos;
+            bool armed;
+            Bath() : nraw(0), pos(0), armed(true) { for (auto &w : win) w = NAN; }
+          };
+          static Bath baths[2];
+          Bath &s = baths[b];
+
+          // Median of the last 3 valid readings (rejects single bad readings)
+          float cur = NAN;
+          if (!std::isnan(rh)) {
+            s.raw[s.nraw % 3] = rh;
+            if (++s.nraw >= 6) s.nraw -= 3;
+            if (s.nraw >= 3) {
+              float lo = std::min(s.raw[0], s.raw[1]), hi = std::max(s.raw[0], s.raw[1]);
+              cur = std::max(lo, std::min(hi, s.raw[2]));
+            }
+          }
+          s.win[s.pos] = cur;
+          s.pos = (s.pos + 1) % N;
+          if (std::isnan(cur)) return;
+
+          float low = cur;
+          for (float w : s.win) if (!std::isnan(w)) low = std::min(low, w);
+          float jump = cur - low;
+          float threshold = b == 0 ? id(main_shower_threshold).state : id(kids_shower_threshold).state;
+          uint32_t &until = b == 0 ? id(g_main_shower_until) : id(g_kids_shower_until);
+          if (b == 0) id(main_shower_jump).publish_state(jump);
+          else id(kids_shower_jump).publish_state(jump);
+
+          if (until != 0) {
+            s.armed = false;                              // running, also if started by hand
+          } else if (!s.armed) {
+            if (jump < threshold / 2) s.armed = true;
+          } else if (jump >= threshold && id(auto_shower).state && id(g_ready)) {
+            s.armed = false;
+            until = (millis() + ${shower_min} * 60000UL) | 1;
+            ESP_LOGI("vmc", "%s shower detected: RH +%.1f", b == 0 ? "Main bathroom" : "Kids bathroom", jump);
+          }
+
+esphome:
+  name: espvmc
+  friendly_name: ESPVMC
+  on_boot:
+    priority: -100
+    then:
+      - delay: 65s          # ESPHome marks a new build good after 60 s
+      - lambda: id(g_ready) = true;
+      - delay: 30s
+      - lambda: id(g_boot_open) = false;
+
+esp32:
+  board: esp32dev
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret espvmc__encryption_key
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ESPVMC Fallback Hotspot
+    password: !secret espvmc__ap_password
+  use_address: espvmc.localdomain
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Paris
+
+interval:
+  - interval: 1s
+    then:
+      - script.execute: compute_targets
+  - interval: 150ms
+    then:
+      - script.execute: servo_tick
+
+globals:
+  - {id: g_ready,        type: bool,     initial_value: "false"}   # servos may move
+  - {id: g_boot_open,    type: bool,     initial_value: "true"}    # boot: all open first
+  - {id: g_force,        type: int,      initial_value: "-1"}      # forced mode, -1 = none
+  - {id: g_shown,        type: int,      initial_value: "-1"}      # mode shown by the selector
+  - {id: g_force_until,  type: uint32_t, initial_value: "0"}       # millis(), 0 = off
+  - {id: g_vent_until,   type: uint32_t, initial_value: "0"}
+  - {id: g_main_shower_until, type: uint32_t, initial_value: "0"}
+  - {id: g_kids_shower_until,   type: uint32_t, initial_value: "0"}
+  - id: g_want                                                     # flap %, NAN = not set yet
+    type: float[7]
+    initial_value: "{NAN, NAN, NAN, NAN, NAN, NAN, NAN}"
+
+select:
+  - platform: template
+    id: mode_select
+    name: "Mode"
+    icon: mdi:fan
+    optimistic: true
+    initial_option: "Auto"
+    options: ["Auto", "Day", "Night", "Cooking", "Workshop vent", "Main shower", "Kids shower", "Both showers", "All open"]
+    set_action:
+      - lambda: |-
+          auto in_min = [](uint32_t m) -> uint32_t { return (millis() + m * 60000UL) | 1; };
+          bool main_shower = x == "Main shower" || x == "Both showers";
+          bool kids_shower   = x == "Kids shower"   || x == "Both showers";
+          id(g_main_shower_until) = main_shower ? in_min(${shower_min}) : 0;
+          id(g_kids_shower_until)   = kids_shower   ? in_min(${shower_min}) : 0;
+          if (!main_shower && !kids_shower) {      // a shower keeps a running vent / forced mode
+            id(g_vent_until) = x == "Workshop vent" ? in_min(${vent_min}) : 0;
+            id(g_force) = x == "Day" ? 0 : x == "Night" ? 1 : x == "Cooking" ? 2 : x == "All open" ? 7 : -1;
+            id(g_force_until) = id(g_force) >= 0 ? in_min(${force_min}) : 0;
+          } else if (id(g_force) == 7) {   // All open would hide the shower
+            id(g_force) = -1;
+            id(g_force_until) = 0;
+          }
+          id(g_shown) = -2;            // publish again on the next tick
+
+switch:
+  - platform: template
+    id: winter_mode
+    name: "Winter mode"
+    icon: mdi:snowflake
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_shower
+    name: "Automatic shower detection"
+    icon: mdi:shower-head
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+number:
+  - platform: template
+    id: main_shower_threshold
+    name: "Main shower threshold"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 3
+    max_value: 40
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+  - platform: template
+    id: kids_shower_threshold
+    name: "Kids shower threshold"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 3
+    max_value: 40
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+
+output:
+  - {platform: ledc, id: pwm_corridor, pin: GPIO19, frequency: 50 Hz}
+  - {platform: ledc, id: pwm_mainbathroom,   pin: GPIO18, frequency: 50 Hz}
+  - {platform: ledc, id: pwm_kidsbathroom,     pin: GPIO21, frequency: 50 Hz}
+  - {platform: ledc, id: pwm_toilet,   pin: GPIO22, frequency: 50 Hz}
+  - {platform: ledc, id: pwm_kitchen,  pin: GPIO4,  frequency: 50 Hz}
+  - {platform: ledc, id: pwm_laundry,  pin: GPIO17, frequency: 50 Hz}
+  - {platform: ledc, id: pwm_workshop, pin: GPIO23, frequency: 50 Hz}
+
+servo:
+  - {id: servo_corridor, output: pwm_corridor, restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_mainbathroom,   output: pwm_mainbathroom,   restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_kidsbathroom,     output: pwm_kidsbathroom,     restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_toilet,   output: pwm_toilet,   restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_kitchen,  output: pwm_kitchen,  restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_laundry,  output: pwm_laundry,  restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+  - {id: servo_workshop, output: pwm_workshop, restore: false, min_level: "${servo_pulse_min}", max_level: "${servo_pulse_max}"}
+
+# Offsets: lab calibration 2026-11-25 (reference 65.3 % / 18.4 C), with the
+# main bathroom and toilet sensors swapped afterwards. An offset follows its sensor.
+sensor:
+  - platform: dht
+    model: AM2302
+    pin: GPIO27
+    update_interval: ${dht_slow}
+    temperature:
+      name: "Corridor temperature"
+      filters: [offset: -0.2, &t_rate {or: [throttle: 60s, delta: 0.3]}]
+    humidity:
+      name: "Corridor humidity"
+      accuracy_decimals: 1
+      filters: [offset: 2.4, &rh_max {clamp: {max_value: 100}}, &rh_rate {or: [throttle: 60s, delta: 1.0]}]
+  - platform: dht
+    model: AM2302
+    pin: GPIO26
+    update_interval: ${dht_fast}
+    temperature:
+      name: "Main bathroom temperature"
+      filters: [offset: 0.0, *t_rate]
+    humidity:
+      name: "Main bathroom humidity"
+      accuracy_decimals: 1
+      filters: [offset: -0.5, *rh_max, *rh_rate]
+      on_raw_value:
+        - script.execute: {id: detect_shower, b: 0, rh: !lambda "return x;"}
+  - platform: dht
+    model: AM2302
+    pin: GPIO25
+    update_interval: ${dht_fast}
+    temperature:
+      name: "Kids bathroom temperature"
+      filters: [offset: 0.0, *t_rate]
+    humidity:
+      name: "Kids bathroom humidity"
+      accuracy_decimals: 1
+      filters: [offset: -3.2, *rh_max, *rh_rate]
+      on_raw_value:
+        - script.execute: {id: detect_shower, b: 1, rh: !lambda "return x;"}
+  - platform: dht
+    model: AM2302
+    pin: GPIO33
+    update_interval: ${dht_slow}
+    temperature:
+      name: "Toilet temperature"
+      filters: [offset: -0.4, *t_rate]
+    humidity:
+      name: "Toilet humidity"
+      accuracy_decimals: 1
+      filters: [offset: 13.8, *rh_max, *rh_rate]
+  - platform: dht
+    model: AM2302
+    pin: GPIO13
+    update_interval: ${dht_slow}
+    temperature:
+      name: "Kitchen temperature"
+      filters: [offset: -0.5, *t_rate]
+    humidity:
+      name: "Kitchen humidity"
+      accuracy_decimals: 1
+      filters: [offset: 0.0, *rh_max, *rh_rate]
+  - platform: dht
+    model: AM2302
+    pin: GPIO14
+    update_interval: ${dht_slow}
+    temperature:
+      name: "Laundry temperature"
+      filters: [offset: 0.0, *t_rate]
+    humidity:
+      name: "Laundry humidity"
+      accuracy_decimals: 1
+      filters: [offset: -2.2, *rh_max, *rh_rate]
+  - platform: dht
+    model: AM2302
+    pin: GPIO32
+    update_interval: ${dht_slow}
+    temperature:
+      name: "Workshop temperature"
+      filters: [offset: 0.0, *t_rate]
+    humidity:
+      name: "Workshop humidity"
+      accuracy_decimals: 1
+      filters: [offset: 1.8, *rh_max, *rh_rate]
+
+  # RH rise over the last 5 min: use these to choose the thresholds
+  - platform: template
+    id: main_shower_jump
+    name: "Main bathroom humidity jump"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: never
+    filters: [*rh_rate]
+  - platform: template
+    id: kids_shower_jump
+    name: "Kids bathroom humidity jump"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: never
+    filters: [*rh_rate]
+
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+
+text_sensor:
+  - platform: template
+    id: active_mode
+    name: "Active mode"
+    icon: mdi:fan-auto
+    update_interval: never
+  - platform: template
+    id: flap_openings
+    name: "Flap openings"
+    icon: mdi:valve
+    update_interval: never
+  - platform: version
+    name: "Firmware version"
+  - platform: template
+    name: "VMC FW revision"
+    entity_category: diagnostic
+    lambda: return {"operational rev 1"};
+
+button:
+  - platform: restart
+    name: "Restart"
+
+binary_sensor:
+  - platform: status
+    name: "Status"

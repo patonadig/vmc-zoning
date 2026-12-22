@@ -1,0 +1,30 @@
+# Retired designs, sketches, renders and prints
+obsolete/
+Obsolete/
+renders/
+Stock VMC pics/
+Cable management/
+Initial prototype/
+Controller/esphome/current one.txt
+
+# Python caches
+__pycache__/
+*.pyc
+
+# KiCad: backups, caches, per-user state, lock files
+*-backups/
+fp-info-cache
+*.kicad_prl
+*.lck
+~*
+
+# ESPHome secrets and build output
+secrets.yaml
+.esphome/
+
+# OpenSCAD / editor / OS clutter
+*.bak
+*~
+.vscode/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,1064 @@
+# VMC zoning box - TEST firmware (ESP32-WROOM-32E N4 carrier board).
+# Single file, ready for the ESPHome dashboard.
+#
+# - 7 zones, each: flap % slider, servo min / max (config), temp + humidity.
+# - Servos move strictly ONE AT A TIME (PSU limit): the servo signal is only
+#   on while a servo moves (straight to position, no ramp), then it is detached.
+#   The worker always drives towards the latest requested value, so
+#   commands never pile up.
+# - Boot: after ${boot_move_delay}, all flaps go to 100 % (full open), one after the other.
+#   First boot: min = max = 50 %, so every servo goes to 50 %.
+# - Changing a zone's min moves that flap to 0 %, and changing its max moves
+#   it to 100 %, so you can calibrate by watching the flap.
+# - Servo % (0..100) = ESPHome servo level -1..+1. Flap % maps linearly from
+#   min (flap 0 %) to max (flap 100 %); the servo never leaves that range.
+#   Max may be BELOW min (flap opens towards lower servo %); both work.
+# - To hide min/max from HA later: add `internal: true` to the "servo min" /
+#   "servo max" numbers.
+#
+# Zone             servo  AM2302   (pin plan 2026-11-21, SPEC.md section 7)
+#   Workshop         GPIO23 GPIO32
+#   Toilet           GPIO22 GPIO33
+#   Kids bathroom    GPIO21 GPIO25
+#   Corridor         GPIO19 GPIO26
+#   Main bathroom  GPIO18 GPIO27
+#   Laundry          GPIO17 GPIO14
+#   Kitchen          GPIO4  GPIO13
+
+substitutions:
+  # Servo pulse range at 50 Hz (20 ms period): servo 0 % = min, 100 % = max.
+  # 2.5 % = 0.5 ms, 12.5 % = 2.5 ms (ESPHome default 3 % / 12 % = 0.6 / 2.4 ms).
+  # Changing these shifts every zone's calibration: re-check min/max after.
+  servo_pulse_min: "2.5%"
+  servo_pulse_max: "12.5%"
+  servo_move_ms: "700"       # signal on time per move (no ramp); SG90 needs ~0.3 s for 180 deg
+  boot_move_delay: 65s       # no servo moves before this: ESPHome marks a new build
+                             # good after 60 s; a reset before that = OTA rollback
+  dht_interval: 300s
+  # Invert: "true" if the flap opens when the servo % goes DOWN. Firmware
+  # only, not exposed to HA. Min/max are then entered in flap terms and the
+  # servo gets 100 - value.
+  workshop_invert: "false"
+  toilet_invert: "false"
+  kidsbathroom_invert: "false"
+  corridor_invert: "false"
+  mainbathroom_invert: "false"
+  laundry_invert: "false"
+  kitchen_invert: "false"
+
+esphome:
+  name: espvmc
+  friendly_name: ESPVMC
+  on_boot:
+    priority: -100   # after all components are set up
+    then:
+      - lambda: |-
+          ESP_LOGI("vmc", "VMC test FW rev 8 (no ramp, 0.5-2.5 ms pulses) - servo moves start in ${boot_move_delay}");
+      - delay: ${boot_move_delay}
+      - lambda: |-
+          ESP_LOGI("vmc", "Boot delay over, moving servos");
+          id(g_ready) = true;
+      - script.execute: recalc_workshop
+      - script.execute: recalc_toilet
+      - script.execute: recalc_kidsbathroom
+      - script.execute: recalc_corridor
+      - script.execute: recalc_mainbathroom
+      - script.execute: recalc_laundry
+      - script.execute: recalc_kitchen
+
+esp32:
+  board: esp32dev
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret espvmc__encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ESPVMC Fallback Hotspot
+    password: !secret espvmc__ap_password
+
+  use_address: espvmc.localdomain
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+
+globals:
+  - id: g_ready                 # false until on_boot; blocks moves during setup
+    type: bool
+    initial_value: "false"
+  - id: g_desired               # wanted servo level per zone (-1..+1), NAN = unknown
+    type: float[7]
+    initial_value: "{NAN, NAN, NAN, NAN, NAN, NAN, NAN}"
+  - id: g_applied               # last level sent per zone, NAN = never moved
+    type: float[7]
+    initial_value: "{NAN, NAN, NAN, NAN, NAN, NAN, NAN}"
+
+output:
+  # ---- Workshop (servo GPIO23, AM2302 GPIO32) ----
+  - platform: ledc
+    id: pwm_workshop
+    pin: GPIO23
+    frequency: 50 Hz
+  # ---- Toilet (servo GPIO22, AM2302 GPIO33) ----
+  - platform: ledc
+    id: pwm_toilet
+    pin: GPIO22
+    frequency: 50 Hz
+  # ---- Kids bathroom (servo GPIO21, AM2302 GPIO25) ----
+  - platform: ledc
+    id: pwm_kidsbathroom
+    pin: GPIO21
+    frequency: 50 Hz
+  # ---- Corridor (servo GPIO19, AM2302 GPIO26) ----
+  - platform: ledc
+    id: pwm_corridor
+    pin: GPIO19
+    frequency: 50 Hz
+  # ---- Main bathroom (servo GPIO18, AM2302 GPIO27) ----
+  - platform: ledc
+    id: pwm_mainbathroom
+    pin: GPIO18
+    frequency: 50 Hz
+  # ---- Laundry (servo GPIO17, AM2302 GPIO14) ----
+  - platform: ledc
+    id: pwm_laundry
+    pin: GPIO17
+    frequency: 50 Hz
+  # ---- Kitchen (servo GPIO4, AM2302 GPIO13) ----
+  - platform: ledc
+    id: pwm_kitchen
+    pin: GPIO4
+    frequency: 50 Hz
+
+servo:
+  # ---- Workshop (servo GPIO23, AM2302 GPIO32) ----
+  - id: servo_workshop
+    output: pwm_workshop
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Toilet (servo GPIO22, AM2302 GPIO33) ----
+  - id: servo_toilet
+    output: pwm_toilet
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Kids bathroom (servo GPIO21, AM2302 GPIO25) ----
+  - id: servo_kidsbathroom
+    output: pwm_kidsbathroom
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Corridor (servo GPIO19, AM2302 GPIO26) ----
+  - id: servo_corridor
+    output: pwm_corridor
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Main bathroom (servo GPIO18, AM2302 GPIO27) ----
+  - id: servo_mainbathroom
+    output: pwm_mainbathroom
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Laundry (servo GPIO17, AM2302 GPIO14) ----
+  - id: servo_laundry
+    output: pwm_laundry
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+  # ---- Kitchen (servo GPIO4, AM2302 GPIO13) ----
+  - id: servo_kitchen
+    output: pwm_kitchen
+    restore: false
+    min_level: ${servo_pulse_min}
+    max_level: ${servo_pulse_max}
+
+number:
+  # ---- Workshop (servo GPIO23, AM2302 GPIO32) ----
+  - platform: template
+    id: workshop_flap
+    name: "Workshop flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_workshop
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: workshop_min
+    name: "Workshop servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_workshop
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: workshop_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: workshop_max
+    name: "Workshop servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_workshop
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: workshop_flap
+                value: 100
+  # ---- Toilet (servo GPIO22, AM2302 GPIO33) ----
+  - platform: template
+    id: toilet_flap
+    name: "Toilet flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_toilet
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: toilet_min
+    name: "Toilet servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_toilet
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: toilet_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: toilet_max
+    name: "Toilet servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_toilet
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: toilet_flap
+                value: 100
+  # ---- Kids bathroom (servo GPIO21, AM2302 GPIO25) ----
+  - platform: template
+    id: kidsbathroom_flap
+    name: "Kids bathroom flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_kidsbathroom
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: kidsbathroom_min
+    name: "Kids bathroom servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_kidsbathroom
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: kidsbathroom_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: kidsbathroom_max
+    name: "Kids bathroom servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_kidsbathroom
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: kidsbathroom_flap
+                value: 100
+  # ---- Corridor (servo GPIO19, AM2302 GPIO26) ----
+  - platform: template
+    id: corridor_flap
+    name: "Corridor flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_corridor
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: corridor_min
+    name: "Corridor servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_corridor
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: corridor_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: corridor_max
+    name: "Corridor servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_corridor
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: corridor_flap
+                value: 100
+  # ---- Main bathroom (servo GPIO18, AM2302 GPIO27) ----
+  - platform: template
+    id: mainbathroom_flap
+    name: "Main bathroom flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_mainbathroom
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: mainbathroom_min
+    name: "Main bathroom servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_mainbathroom
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: mainbathroom_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: mainbathroom_max
+    name: "Main bathroom servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_mainbathroom
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: mainbathroom_flap
+                value: 100
+  # ---- Laundry (servo GPIO17, AM2302 GPIO14) ----
+  - platform: template
+    id: laundry_flap
+    name: "Laundry flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_laundry
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: laundry_min
+    name: "Laundry servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_laundry
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: laundry_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: laundry_max
+    name: "Laundry servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_laundry
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: laundry_flap
+                value: 100
+  # ---- Kitchen (servo GPIO4, AM2302 GPIO13) ----
+  - platform: template
+    id: kitchen_flap
+    name: "Kitchen flap"
+    icon: mdi:valve
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: false
+    initial_value: 100   # boot: full open
+    on_value:
+      - script.execute: recalc_kitchen
+
+  # Servo % at flap 0 % (closed, minimum flow). Hide later with internal: true.
+  - platform: template
+    id: kitchen_min
+    name: "Kitchen servo min"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_kitchen
+      # Calibration aid: show the new closed position right away.
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: kitchen_flap
+                value: 0
+
+  # Servo % at flap 100 % (full open). Hide later with internal: true.
+  - platform: template
+    id: kitchen_max
+    name: "Kitchen servo max"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    on_value:
+      - script.execute: recalc_kitchen
+      - if:
+          condition:
+            lambda: return id(g_ready);
+          then:
+            - number.set:
+                id: kitchen_flap
+                value: 100
+
+sensor:
+  # ---- Workshop (servo GPIO23, AM2302 GPIO32) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO32
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Workshop temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Workshop humidity"
+      accuracy_decimals: 1
+  # ---- Toilet (servo GPIO22, AM2302 GPIO33) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO33
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Toilet temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Toilet humidity"
+      accuracy_decimals: 1
+  # ---- Kids bathroom (servo GPIO21, AM2302 GPIO25) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO25
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Kids bathroom temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Kids bathroom humidity"
+      accuracy_decimals: 1
+  # ---- Corridor (servo GPIO19, AM2302 GPIO26) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO26
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Corridor temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Corridor humidity"
+      accuracy_decimals: 1
+  # ---- Main bathroom (servo GPIO18, AM2302 GPIO27) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO27
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Main bathroom temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Main bathroom humidity"
+      accuracy_decimals: 1
+  # ---- Laundry (servo GPIO17, AM2302 GPIO14) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO14
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Laundry temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Laundry humidity"
+      accuracy_decimals: 1
+  # ---- Kitchen (servo GPIO4, AM2302 GPIO13) ----
+  - platform: dht
+    model: AM2302
+    pin: GPIO13
+    update_interval: ${dht_interval}
+    temperature:
+      name: "Kitchen temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "Kitchen humidity"
+      accuracy_decimals: 1
+  # ---- Diagnostics ----
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+
+text_sensor:
+  - platform: version          # shows ESPHome version + compile time
+    name: "Firmware version"
+  - platform: template
+    name: "VMC FW revision"
+    entity_category: diagnostic
+    lambda: return {"test rev 8"};
+
+script:
+  - id: kick_worker
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: return id(g_ready);
+              - not:
+                  script.is_running: servo_worker
+          then:
+            - script.execute: servo_worker
+
+  # Walks the zones in order and moves any that are off target, one at a
+  # time, until all of them match. New requests during a run are picked up.
+  - id: servo_worker
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: |-
+              for (int i = 0; i < 7; i++) {
+                float d = id(g_desired)[i], a = id(g_applied)[i];
+                if (!std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f)) return true;
+              }
+              return false;
+          then:
+            - script.execute: step_workshop
+            - script.wait: step_workshop
+            - script.execute: step_toilet
+            - script.wait: step_toilet
+            - script.execute: step_kidsbathroom
+            - script.wait: step_kidsbathroom
+            - script.execute: step_corridor
+            - script.wait: step_corridor
+            - script.execute: step_mainbathroom
+            - script.wait: step_mainbathroom
+            - script.execute: step_laundry
+            - script.wait: step_laundry
+            - script.execute: step_kitchen
+            - script.wait: step_kitchen
+
+  # ---- Workshop ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_workshop
+    then:
+      - lambda: |-
+          float mn = id(workshop_min).state;
+          float mx = id(workshop_max).state;
+          float f  = id(workshop_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${workshop_invert}) pct = 100.0f - pct;
+          id(g_desired)[0] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 0: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_workshop
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[0], a = id(g_applied)[0];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[0] = id(g_desired)[0];
+                ESP_LOGI("vmc", "Workshop: servo -> %.1f %%", (id(g_applied)[0] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_workshop
+                level: !lambda return id(g_applied)[0];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_workshop
+  # ---- Toilet ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_toilet
+    then:
+      - lambda: |-
+          float mn = id(toilet_min).state;
+          float mx = id(toilet_max).state;
+          float f  = id(toilet_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${toilet_invert}) pct = 100.0f - pct;
+          id(g_desired)[1] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 1: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_toilet
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[1], a = id(g_applied)[1];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[1] = id(g_desired)[1];
+                ESP_LOGI("vmc", "Toilet: servo -> %.1f %%", (id(g_applied)[1] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_toilet
+                level: !lambda return id(g_applied)[1];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_toilet
+  # ---- Kids bathroom ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_kidsbathroom
+    then:
+      - lambda: |-
+          float mn = id(kidsbathroom_min).state;
+          float mx = id(kidsbathroom_max).state;
+          float f  = id(kidsbathroom_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${kidsbathroom_invert}) pct = 100.0f - pct;
+          id(g_desired)[2] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 2: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_kidsbathroom
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[2], a = id(g_applied)[2];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[2] = id(g_desired)[2];
+                ESP_LOGI("vmc", "Kids bathroom: servo -> %.1f %%", (id(g_applied)[2] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_kidsbathroom
+                level: !lambda return id(g_applied)[2];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_kidsbathroom
+  # ---- Corridor ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_corridor
+    then:
+      - lambda: |-
+          float mn = id(corridor_min).state;
+          float mx = id(corridor_max).state;
+          float f  = id(corridor_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${corridor_invert}) pct = 100.0f - pct;
+          id(g_desired)[3] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 3: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_corridor
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[3], a = id(g_applied)[3];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[3] = id(g_desired)[3];
+                ESP_LOGI("vmc", "Corridor: servo -> %.1f %%", (id(g_applied)[3] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_corridor
+                level: !lambda return id(g_applied)[3];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_corridor
+  # ---- Main bathroom ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_mainbathroom
+    then:
+      - lambda: |-
+          float mn = id(mainbathroom_min).state;
+          float mx = id(mainbathroom_max).state;
+          float f  = id(mainbathroom_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${mainbathroom_invert}) pct = 100.0f - pct;
+          id(g_desired)[4] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 4: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_mainbathroom
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[4], a = id(g_applied)[4];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[4] = id(g_desired)[4];
+                ESP_LOGI("vmc", "Main bathroom: servo -> %.1f %%", (id(g_applied)[4] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_mainbathroom
+                level: !lambda return id(g_applied)[4];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_mainbathroom
+  # ---- Laundry ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_laundry
+    then:
+      - lambda: |-
+          float mn = id(laundry_min).state;
+          float mx = id(laundry_max).state;
+          float f  = id(laundry_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${laundry_invert}) pct = 100.0f - pct;
+          id(g_desired)[5] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 5: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_laundry
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[5], a = id(g_applied)[5];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[5] = id(g_desired)[5];
+                ESP_LOGI("vmc", "Laundry: servo -> %.1f %%", (id(g_applied)[5] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_laundry
+                level: !lambda return id(g_applied)[5];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_laundry
+  # ---- Kitchen ----
+  # Flap/min/max -> wanted servo level for this zone, then wake the worker.
+  - id: recalc_kitchen
+    then:
+      - lambda: |-
+          float mn = id(kitchen_min).state;
+          float mx = id(kitchen_max).state;
+          float f  = id(kitchen_flap).state;
+          if (std::isnan(mn) || std::isnan(mx) || std::isnan(f)) return;
+          float pct = mn + (mx - mn) * f / 100.0f;
+          if (${kitchen_invert}) pct = 100.0f - pct;
+          id(g_desired)[6] = pct / 50.0f - 1.0f;
+          ESP_LOGD("vmc", "zone 6: flap %.0f %% -> servo %.1f %% (min %.1f, max %.1f)", f, pct, mn, mx);
+      - script.execute: kick_worker
+
+  # One move of this zone's servo, if needed: attach, go to position, wait, detach.
+  # Only ever called by servo_worker, so only one servo is powered at a time.
+  - id: step_kitchen
+    then:
+      - if:
+          condition:
+            lambda: |-
+              float d = id(g_desired)[6], a = id(g_applied)[6];
+              return !std::isnan(d) && (std::isnan(a) || std::fabs(d - a) > 0.001f);
+          then:
+            - lambda: |-
+                id(g_applied)[6] = id(g_desired)[6];
+                ESP_LOGI("vmc", "Kitchen: servo -> %.1f %%", (id(g_applied)[6] + 1.0f) * 50.0f);
+            - servo.write:
+                id: servo_kitchen
+                level: !lambda return id(g_applied)[6];
+            - delay: ${servo_move_ms}ms
+            - servo.detach: servo_kitchen
+
+  # ---- Test helpers ----
+  - id: all_closed
+    then:
+      - number.set: {id: workshop_flap, value: 0}
+      - number.set: {id: toilet_flap, value: 0}
+      - number.set: {id: kidsbathroom_flap, value: 0}
+      - number.set: {id: corridor_flap, value: 0}
+      - number.set: {id: mainbathroom_flap, value: 0}
+      - number.set: {id: laundry_flap, value: 0}
+      - number.set: {id: kitchen_flap, value: 0}
+
+  - id: all_open
+    then:
+      - number.set: {id: workshop_flap, value: 100}
+      - number.set: {id: toilet_flap, value: 100}
+      - number.set: {id: kidsbathroom_flap, value: 100}
+      - number.set: {id: corridor_flap, value: 100}
+      - number.set: {id: mainbathroom_flap, value: 100}
+      - number.set: {id: laundry_flap, value: 100}
+      - number.set: {id: kitchen_flap, value: 100}
+
+  # Close all, wait until every servo is done, then open all.
+  - id: sweep_test
+    mode: single
+    then:
+      - script.execute: all_closed
+      - delay: 100ms
+      - wait_until:
+          not:
+            script.is_running: servo_worker
+      - delay: 1s
+      - script.execute: all_open
+
+button:
+  - platform: template
+    name: "All flaps closed"
+    icon: mdi:valve-closed
+    on_press:
+      - script.execute: all_closed
+  - platform: template
+    name: "All flaps open"
+    icon: mdi:valve-open
+    on_press:
+      - script.execute: all_open
+  - platform: template
+    name: "Sweep test"
+    icon: mdi:swap-vertical
+    on_press:
+      - script.execute: sweep_test
+  - platform: restart
+    name: "Restart"
+
+binary_sensor:
+  - platform: status
+    name: "Status"
+  - platform: template
+    name: "Servo moving"
+    lambda: return id(servo_worker)->is_running();
