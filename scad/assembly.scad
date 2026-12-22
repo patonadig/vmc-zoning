@@ -1,6 +1,6 @@
 // ============================================================================
 //  VMC ZONING BOX - COMPLETE SYSTEM (assembly view, nothing to print here)
-//  Frame (incl. the motor interface band) + 2 port panels + lid + electronics box + PCB
+//  Frame (incl. the motor interface band) + 2 port panels + lid + electronics box + PCB + cable manager
 //  + 7 damper cartridges (6 x 77, 1 x 124), all in their final LOCKED position.
 //
 //  - The frame comes from stl/box_frame.stl (it is fused in Python by scad/build_frame.py:
@@ -15,7 +15,9 @@
 //         | "no_lid" (looks into the box) | "brace" (frame + handling brace, before the panels go on)
 // ============================================================================
 include <box.scad>
+use <cable_manager.scad>    // cm_base() / cm_cover(), modules only
 part = "none";              // switch off box.scad's own part selector
+SHOW_CABLE_MANAGER = true;  // shield-shaped cable manager on the lid
 view = "assembled";
 SHOW_CARTRIDGES = true;
 SHOW_VENT = true;           // red block = stock vent exhaust zone (approx.)
@@ -30,6 +32,10 @@ module ebox_part(e = 0) {
   translate([0, 0, e])     { color("DimGray") ebox_tray(); pcb_dummy(); }
   translate([0, 0, 2 * e]) color("SlateGray", 0.7) ebox_cover();
 }
+module cable_manager_part(e = 0) if (SHOW_CABLE_MANAGER) translate([0, 0, ROOF_Z + LID_T]) {
+  color("SandyBrown") cm_base();
+  translate([0, 0, e]) color("Peru", 0.7) cm_cover();
+}
 module cartridges(e_side = 0, e_top = 0, top = true) if (SHOW_CARTRIDGES) for (p = PORTS) if (top || p[1] != "top")
   translate(p[1] == "+Y" ? [0, e_side, 0] : p[1] == "-Y" ? [0, -e_side, 0] : [0, 0, e_top])
     port_frame(p) color(p[2] == OWN124 ? "PaleGreen" : "LightGreen")
@@ -39,7 +45,7 @@ module vent_mark() if (SHOW_VENT) color("Red", 0.4) translate([172, Y_NEG - 40, 
 module system(e = 0, lid = true) {
   frame_part();
   panels_part(e);
-  if (lid) { translate([0, 0, 1.5 * e]) { lid_part(); ebox_part(e / 2); } }
+  if (lid) { translate([0, 0, 1.5 * e]) { lid_part(); ebox_part(e / 2); cable_manager_part(e / 2); } }
   cartridges(e * 1.6, 1.5 * e, lid);
   vent_mark();
 }

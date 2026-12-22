@@ -53,11 +53,11 @@ Modes (each has a winter and a summer flow table): Day, Night, Cooking, Workshop
 
 ## Mechanical design
 
-The renders below come from the OpenSCAD sources (`scad/assembly.scad`, `scad/valve77.scad`, `scad/valve124.scad`).
+The renders below come from the OpenSCAD sources (`scad/assembly.scad`, `scad/cable_manager.scad`, `scad/valve77.scad`, `scad/valve124.scad`).
 
 ### Full system
 
-The box is a frame (with the motor interface band fused in), two flat port panels and a lid carrying the electronics box. Seven damper cartridges click into it: three on the lobe panel, two on the lid and two on the kitchen panel (one Ø124 for the kitchen, one Ø77 for the laundry).
+The box is a frame (with the motor interface band fused in), two flat port panels and a lid carrying the electronics box and the cable manager. Seven damper cartridges click into it: three on the lobe panel, two on the lid and two on the kitchen panel (one Ø124 for the kitchen, one Ø77 for the laundry).
 
 | Kitchen side | Lobe side |
 |---|---|
@@ -66,6 +66,14 @@ The box is a frame (with the motor interface band fused in), two flat port panel
 | Exploded | Without the lid |
 |---|---|
 | ![Exploded view](Results/mech_system_exploded.png) | ![Without the lid](Results/mech_system_no_lid.png) |
+
+### Cable management
+
+The servo and sensor cables (and their extension leads) run on top of the lid inside a shield-shaped cable manager, shown in orange. Its wide head runs along the lobe-side edge of the lid and collects the cables from the three lobe dampers and the two top dampers. Its stem runs between the two top cartridges into an opening in the electronics box. Flexible arms hold the cables, and a snap-on cover hides them. The base is fused to the lid through small holes (`scad/cable_manager.scad`).
+
+![Cable manager on the lid](Results/mech_system_top.png)
+
+### Cross-section
 
 Cross-section through the box, showing the motor interface at the bottom, the panels, the lid and the electronics box (PSU and ESP32 carrier):
 
